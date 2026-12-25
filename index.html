@@ -391,6 +391,7 @@ footer .mono{color:var(--ink-2)}
   const SGT=8*60;
   let ROWS=null, HB=undefined; // HB undefined = not loaded yet, null = absent
   let LEDGER=undefined; // 17/11/26: calibration_ledger_summary row; undefined = not loaded, null = unreadable
+  let STAND=[]; // 25/12/26: Haiku's forecasts standing in for live readings that never filed (view stand_ins)
   let GRID=null; // 23/09/26: light rows (id, kind, date, time, close, closes_deferred) for every reading, for the month tables
 
   // Plain by default. The technical layer is one click away and the choice sticks
@@ -702,7 +703,11 @@ footer .mono{color:var(--ink-2)}
     syncToggle();
     if(!rows.length){ app.innerHTML='<div class="empty">No readings in the store yet. Each scheduled run writes one document to <code>readings/&lt;date&gt;-&lt;time&gt;-&lt;kind&gt;</code> as its last step.</div>'; return; }
     rows.sort((a,b)=>String(b.ts||b.id).localeCompare(String(a.ts||a.id)));
-    const latest=rows[0]; const t=runTs(latest); const age=t?Date.now()-t.getTime():null;
+    // 25/12/26: a lost live reading leaves its slot to Haiku's forecast for the
+    // same time. It shows as the call and in the run log, marked; the track
+    // record reads the live rows only, so its marks stay out of it.
+    const shown=rows.concat(STAND).sort((a,b)=>String(b.ts||b.id).localeCompare(String(a.ts||a.id)));
+    const latest=shown[0]; const t=runTs(latest); const age=t?Date.now()-t.getTime():null;
     const o=latest.obs||{}; const w=o.wind||{}, rn=o.rain||{}, rd=o.radar||{}, lt=o.lightning||{}, nc=o.nowcast||{};
     const cc=confClass(latest.conf_level||latest.confidence);
     const A=latest.answers||null;
@@ -712,10 +717,12 @@ footer .mono{color:var(--ink-2)}
     const nx=nextExpected(latest); const st=hbState(); const ga=genAge();
     if(FETCH_ERR){
       banner.classList.add('show'); banner.innerHTML='<b>Not refreshing</b>The data store did not answer ('+esc(FETCH_ERR)+'). Everything below is whatever was last read and may be well out of date.';
-    } else if(ga!=null && ga>FREEZE_H*3600000){
+    } else if(ga!=null && ga>FREEZE_H*3600000 && !latest.stand_in){
       banner.classList.add('show'); banner.innerHTML='<b>Page frozen</b>The readings were last mirrored here '+fmtAge(ga)+' ago, longer than the '+FREEZE_H+' hr overnight gap between readings. The readings may still be running; what has stopped is the step that copies them here.';
     } else if(nx && Date.now()>nx.getTime()+45*60000){
       banner.classList.add('show'); banner.innerHTML='<b>Run missed</b>The '+KINDS[nextOf(latest).k].lbl+' run expected at '+pad(new Date(nx.getTime()+(nx.getTimezoneOffset()+SGT)*60000).getHours())+pad(new Date(nx.getTime()+(nx.getTimezoneOffset()+SGT)*60000).getMinutes())+' hrs is not showing here. Either that reading did not run, or it ran and the step that copies it here did not. Showing the last reading, '+fmtAge(age)+' old.';
+    } else if(latest.stand_in){
+      banner.classList.add('show','warn'); banner.innerHTML='<b>Haiku standing in</b>The usual '+esc(shortKind(latest))+' reading did not arrive. This is the forecast a second model, Haiku, made for the same time.'+(latest.degraded?' It was filed with a gap: '+esc(latest.degraded_reason||'one source could not be read')+'.':'');
     } else if(cc==='degraded'||latest.degraded){
       banner.classList.add('show','warn'); banner.innerHTML='<b>Degraded</b>'+esc(latest.degraded_reason||'Latest run could not read radar; call rests on text products only.');
     } else if(st==='stale'||st==='absent'){
@@ -876,20 +883,21 @@ footer .mono{color:var(--ink-2)}
     // Run log: today expanded, everything older collapsed behind a summary that
     // carries the verdict counts, so it only needs opening when something looks off.
     const today=todayStr();
-    const todayRows=rows.filter(r=>r.date===today);
-    const earlierRows=rows.filter(r=>r.date!==today).slice(0,60);
-    const et={hit:0,miss:0,partial:0,scope:0,unscored:0,none:0,pre:0,rec:0};
+    const todayRows=shown.filter(r=>r.date===today);
+    const earlierRows=shown.filter(r=>r.date!==today).slice(0,60);
+    const et={hit:0,miss:0,partial:0,scope:0,unscored:0,none:0,pre:0,rec:0,si:0};
     // 15/09/26: this counted score.verdict in raw words ("38 hit - 15 part"),
     // which is a DIFFERENT measure from the track record below and printed
     // `part`, a word section 5 of the forecasting model forbids. It now counts
     // the same thing the track record counts, the closed verdicts, and says it
     // in the same words.
-    earlierRows.forEach(r=>{ const k=(()=>{ const f=FINAL[String(r.id||'')]; return !f?(Date.parse(r.ts||'')<CLOSE_START?'pre':'none'):(f.vc==='hit'||f.vc==='miss')?f.vc:'unscored'; })(); et[k]++; if(r.recovery) et.rec++; });
+    earlierRows.forEach(r=>{ if(r.stand_in){ et.si++; return; } const k=(()=>{ const f=FINAL[String(r.id||'')]; return !f?(Date.parse(r.ts||'')<CLOSE_START?'pre':'none'):(f.vc==='hit'||f.vc==='miss')?f.vc:'unscored'; })(); et[k]++; if(r.recovery) et.rec++; });
     const earlierTally=[et.hit?et.hit+' right':'', et.miss?et.miss+' wrong':'',
                         et.unscored?et.unscored+' waiting for a late close':'',
                         et.none?et.none+' not closed yet':'',
                         et.pre?et.pre+' before closing began':'',
-                        et.rec?et.rec+' filled in by the backup':''].filter(Boolean).join(' · ')||'nothing closed yet';
+                        et.rec?et.rec+' filled in by the backup':'',
+                        et.si?et.si+' from Haiku, standing in':''].filter(Boolean).join(' · ')||'nothing closed yet';
 
     // Item 3, 14/09/26: a slot that never filed used to be simply absent, so the
     // only trace of the 09/09 1400 gap was a banner that had long since moved on.
@@ -909,7 +917,7 @@ footer .mono{color:var(--ink-2)}
         + '<td class="confc"><span class="chip crit">missed</span></td>'
         + '<td class="lean-cell">No reading filed for this slot. Either the run did not fire, or it fired and the step that copies it here did not.</td></tr>';
       const c=confClass(r.conf_level||r.confidence); const v=hasScore(r)?verdictClass(r.score.verdict):null;
-      return '<tr><td class="when">'+dmy(r.date)+' '+esc(r.time)+'</td><td class="kindc"><span class="chip kind">'+shortKind(r)+'</span>'+(r.recovery?' <span class="chip warn">rec</span>':'')+'</td><td class="confc"><span class="chip '+chipFor(c)+'">'+esc(r.conf_level||c)+'</span></td><td class="lean-cell"><details'+(DETAIL?' open':'')+'><summary>'+esc((r.answers&&r.answers.consequence)||r.lean||'')+'</summary><div>'+esc((r.lean&&r.answers&&r.answers.consequence?r.lean+'\n':'')+(r.confidence?'Confidence: '+r.confidence+'\n':'')+(Array.isArray(r.unresolved)?r.unresolved.map(u=>'• '+u).join('\n'):'')+(r.route?'\nRoute '+r.route:'')+(framesPlain(r.approach&&r.approach.frames,r.date)?'\nWider radar frames used: '+framesPlain(r.approach.frames,r.date):'')+(v?'\n\nFirst look at '+r.score.of+', taken while its window was still open: '+verdictWord(r.score.verdict)+(dirPlain(r.score.error_direction)?' ('+dirPlain(r.score.error_direction)+')':'')+(r.score.mechanism?'. '+r.score.mechanism:''):''))+'</div></details></td></tr>'; }
+      return '<tr><td class="when">'+dmy(r.date)+' '+esc(r.time)+'</td><td class="kindc"><span class="chip kind">'+shortKind(r)+'</span>'+(r.recovery?' <span class="chip warn">rec</span>':'')+(r.stand_in?' <span class="chip warn">Haiku</span>':'')+'</td><td class="confc"><span class="chip '+chipFor(c)+'">'+esc(r.conf_level||c)+'</span></td><td class="lean-cell"><details'+(DETAIL?' open':'')+'><summary>'+esc((r.answers&&r.answers.consequence)||r.lean||'')+'</summary><div>'+esc((r.lean&&r.answers&&r.answers.consequence?r.lean+'\n':'')+(r.confidence?'Confidence: '+r.confidence+'\n':'')+(Array.isArray(r.unresolved)?r.unresolved.map(u=>'• '+u).join('\n'):'')+(r.route?'\nRoute '+r.route:'')+(framesPlain(r.approach&&r.approach.frames,r.date)?'\nWider radar frames used: '+framesPlain(r.approach.frames,r.date):'')+(v?'\n\nFirst look at '+r.score.of+', taken while its window was still open: '+verdictWord(r.score.verdict)+(dirPlain(r.score.error_direction)?' ('+dirPlain(r.score.error_direction)+')':'')+(r.score.mechanism?'. '+r.score.mechanism:''):''))+'</div></details></td></tr>'; }
     function logTable(rs){ if(!rs.length) return '<div class="empty">No runs filed yet today. The first is the 0700 hrs day-ahead.</div>';
       return '<div class="tablewrap"><table><thead><tr><th>Run</th><th>Kind</th><th>How sure</th><th>The call</th></tr></thead><tbody>'+rs.map(logRow).join('')+'</tbody></table></div>'; }
     const todayAll=todayRows.concat(missedToday()).sort((a,b)=>String(b.time||b.at).localeCompare(String(a.time||a.at)));
@@ -966,6 +974,7 @@ footer .mono{color:var(--ink-2)}
         <div class="top">
           <span class="chip kind">${esc(label(latest))}</span>
           ${latest.recovery?'<span class="chip warn">backup run</span>':''}
+          ${latest.stand_in?'<span class="chip warn">Haiku standing in</span>':''}
           ${hazeChip(o.haze)}
           <span class="mono" style="font-size:13px;color:var(--ink-2)">${dmy(latest.date)} ${esc(latest.time)} hrs</span>
           <span class="age ${age!=null?ageClass(age,9,18):''}">${age!=null?fmtAge(age)+' ago':''}</span>
@@ -1122,6 +1131,9 @@ footer .mono{color:var(--ink-2)}
       // 17/11/26: the closing-call record; a failure here never stops the page
       try{ const lq=await fetch(SB_URL+'/rest/v1/calibration_ledger_summary?select=*',{headers:SB_H,cache:'no-store'});
         LEDGER=lq.ok?((await lq.json())[0]||null):null; }catch(e){ LEDGER=null; }
+      // 25/12/26: the stand-ins; a failure here never stops the page
+      try{ const sq=await fetch(SB_URL+'/rest/v1/stand_ins?select=id,doc&order=ts.desc&limit=20',{headers:SB_H,cache:'no-store'});
+        STAND=sq.ok?(await sq.json()).map(x=>x&&x.doc?Object.assign({},x.doc,{id:x.id,stand_in:true}):null).filter(Boolean):[]; }catch(e){ STAND=[]; }
       if(!r.ok) throw new Error('readings HTTP '+r.status);
       if(!m.ok) throw new Error('meta HTTP '+m.status);
       const rows=await r.json(), meta=await m.json();
